@@ -1,0 +1,22 @@
+# Dependencies
+node_modules/
+.next/
+
+# Datasets
+database/
+*.zip
+
+# Training outputs and weights
+runs/
+outputs/
+weights/
+models/
+*.pt
+*.pth
+*.onnx
+
+# Python / misc
+__pycache__/
+*.pyc
+*.log
+.ipynb_checkpoints/
