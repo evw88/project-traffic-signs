@@ -4,7 +4,7 @@ Web interface for the detection+classification pipeline trained by `../train.ipy
 
 ## Run
 
-1. start the model service (loads `runs/yolov8n_traffic_signs*/weights/best.pt` + `../models/gtsrb_cnn_scratch.pth`):
+1. start the model service (loads latest `runs/**/yolov8n_traffic_signs*/weights/best.pt`):
 
    ```
    # from the project root

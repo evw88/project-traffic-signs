@@ -5,8 +5,22 @@ ui/node_modules/
 
 # Build files
 .next/
+ui/.next/
 dist/
 build/
+
+# Logs
+*.log
+server_*.log
+ui_test*.log
+
+# Model weights (large binary files)
+*.pt
+!yolov8n.pt
+
+# Python cache
+__pycache__/
+*.pyc
 
 # Python
 __pycache__/
