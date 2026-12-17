@@ -42,7 +42,7 @@ class InferenceEngine:
 
     def load(self):
         self.model = UnifiedTrafficSignModel(
-            weights_path=None,          # auto-pick most recent runs/*/weights/best.pt
+            weights_path=None,          # auto-pick highest-numbered runs/*/weights/best.pt
             num_classes=len(DET_CLASSES),
             device=device,
             img_size=IMG_DET_SIZE,
@@ -50,6 +50,7 @@ class InferenceEngine:
         self.model.eval()
         self.ready = True
         print(f"[infer] unified model loaded on {device} "
+              f"from {getattr(self.model, 'weights_path', '?')} "
               f"(imgsz={IMG_DET_SIZE}, conf={DEF_CONF})")
 
     @torch.no_grad()

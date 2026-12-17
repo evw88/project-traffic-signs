@@ -33,16 +33,25 @@ DET_CLASSES = [
 
 
 def _select_best_weights() -> str:
-    """Auto-pick the most recent trained best.pt under runs/, fall back to yolov8n.pt."""
+    """Pick the trained detector to serve.
+
+    Prefers the highest-numbered run (yolov8n_traffic_signs-7 over -6 ... base):
+    the run number reflects training order/quality, while mtimes get rewritten
+    by git checkouts. Falls back to most-recent best.pt, then yolov8n.pt.
+    """
     from pathlib import Path
     root = Path(__file__).resolve().parent.parent
-    candidates = sorted(
-        root.rglob("runs/**/weights/best.pt"),
-        key=lambda p: p.stat().st_mtime,
-    )
-    if candidates:
-        return str(candidates[-1].resolve())
-    return "yolov8n.pt"
+    candidates = list(root.rglob("runs/**/weights/best.pt"))
+    if not candidates:
+        return "yolov8n.pt"
+
+    def run_number(p: Path) -> int:
+        run_name = p.parent.parent.name          # e.g. yolov8n_traffic_signs-7
+        tail = run_name.rsplit("-", 1)[-1]
+        return int(tail) if tail.isdigit() else 0
+
+    best = max(candidates, key=lambda p: (run_number(p), p.stat().st_mtime))
+    return str(best.resolve())
 
 
 class UnifiedTrafficSignModel(nn.Module):
@@ -71,6 +80,7 @@ class UnifiedTrafficSignModel(nn.Module):
         self.lstm_hidden = int(lstm_hidden)
 
         weights_path = weights_path or _select_best_weights()
+        self.weights_path = weights_path
 
         # --- YOLO (backbone + neck + detect head), all trainable -------------
         self.yolo = YOLO(weights_path)
