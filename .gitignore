@@ -1,12 +1,19 @@
+
 # Dependencies
 node_modules/
-.next/
+ui/node_modules/
 
-# Datasets
+# Build files
+.next/
+ui/.next/
+dist/
+build/
+
+# Datasets (large — kept on disk, never committed)
 database/
 *.zip
 
-# Training outputs and weights
+# Training outputs and weights (large — kept on disk, never committed)
 runs/
 outputs/
 weights/
@@ -15,8 +22,14 @@ models/
 *.pth
 *.onnx
 
-# Python / misc
+# Logs
+*.log
+server_*.log
+ui_test*.log
+
+# Python
 __pycache__/
 *.pyc
-*.log
+venv/
+.env
 .ipynb_checkpoints/

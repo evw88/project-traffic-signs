@@ -159,8 +159,8 @@ export default function Page() {
       return;
     }
     zeroRef.current = 0;
-    // keep uploaded frames light: cap the long side at 1600 px
-    const scale = Math.min(1, 1600 / v.videoWidth);
+    // keep uploaded frames light: cap the long side at 1600 px (both axes)
+    const scale = Math.min(1, 1600 / v.videoWidth, 1600 / v.videoHeight);
     const w = Math.round(v.videoWidth * scale) || v.videoWidth;
     const h = Math.round(v.videoHeight * scale) || v.videoHeight;
     c.width = w; c.height = h;
@@ -187,7 +187,7 @@ export default function Page() {
           setLiveDets(shown);
           setLiveStats((s) => {
             const classes = { ...s.classes };
-            dets.forEach((d) => { classes[d.yolo_class] = (classes[d.yolo_class] || 0) + 1; });
+            dets.forEach((d) => { classes[d.class_name] = (classes[d.class_name] || 0) + 1; });
             return { frames: s.frames + 1, signs: s.signs + dets.length, classes };
           });
           drawOverlay(w, h, shown);
@@ -217,20 +217,12 @@ export default function Page() {
       ctx.lineWidth = lw;
       ctx.strokeStyle = "#ffc400";
       ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
-      const l1 = `${d.yolo_class} ${Math.round(d.yolo_conf * 100)}%`;
+      const l1 = `${d.class_name} ${Math.round(d.confidence * 100)}%`;
       const ly1 = Math.max(0, y1 - th - 2);
       ctx.fillStyle = "rgba(30, 20, 0, .78)";
       ctx.fillRect(x1, ly1, ctx.measureText(l1).width + pad * 2, th);
       ctx.fillStyle = "#ffd54a";
       ctx.fillText(l1, x1 + pad, ly1 + pad);
-      if (d.cnn_class) {
-        const l2 = d.cnn_class;
-        const ly2 = Math.min(h - th - 1, y2 + 2);
-        ctx.fillStyle = "rgba(0, 35, 12, .78)";
-        ctx.fillRect(x1, ly2, ctx.measureText(l2).width + pad * 2, th);
-        ctx.fillStyle = "#7dff8a";
-        ctx.fillText(l2, x1 + pad, ly2 + pad);
-      }
     }
   }
 
@@ -245,8 +237,8 @@ export default function Page() {
       <div className="hero">
         <h1>🚦 Traffic Sign Recognition</h1>
         <p>
-          YOLOv8n detects the panels · GTSRB CNN names each one.<br />
-          Upload a photo — or drop dashcam footage and watch the models work live.
+          Unified YOLO + Transformer + LSTM model detects and classifies traffic signs.<br />
+          Upload a photo — or drop dashcam footage and watch live detection.
         </p>
       </div>
 
@@ -384,9 +376,8 @@ export default function Page() {
             <div className="dets" style={{ marginTop: 10 }}>
               {liveDets.map((d, i) => (
                 <div className="det" key={i}>
-                  <span className="chip">YOLO · {d.yolo_class}</span>
-                  {d.cnn_class && <span className="chip green">CNN · {d.cnn_class}</span>}
-                  <span className="bar">det {Math.round(d.yolo_conf * 100)}%{d.cnn_class ? `  ·  cls ${Math.round(d.cnn_conf * 100)}%` : ""}</span>
+                  <span className="chip">{d.class_name}</span>
+                  <span className="bar">{Math.round(d.confidence * 100)}%</span>
                 </div>
               ))}
             </div>
@@ -397,7 +388,7 @@ export default function Page() {
       {loading && (
         <div className="card" style={{ marginTop: 20, textAlign: "center" }}>
           <div className="spinner" />
-          Running YOLOv8 + CNN…
+          Running unified model…
         </div>
       )}
 
@@ -411,14 +402,13 @@ export default function Page() {
         <div className="card result" style={{ marginTop: 20 }}>
           {result.detections.length === 0
             ? <p style={{ textAlign: "center", color: "var(--muted)" }}>No traffic sign detected — try an image with signs closer to the camera.</p>
-            : <p style={{ margin: 0, color: "var(--muted)" }}>{result.detections.length} panel(s) detected.</p>}
+            : <p style={{ margin: 0, color: "var(--muted)" }}>{result.detections.length} sign(s) detected.</p>}
           <img src={result.annotated} alt="annotated result" />
           <div className="dets">
             {result.detections.map((d, i) => (
               <div className="det" key={i}>
-                <span className="chip">YOLO · {d.yolo_class}</span>
-                {d.cnn_class && <span className="chip green">CNN · {d.cnn_class}</span>}
-                <span className="bar">det {Math.round(d.yolo_conf * 100)}%{d.cnn_class ? `  ·  cls ${Math.round(d.cnn_conf * 100)}%` : ""}</span>
+                <span className="chip">{d.class_name}</span>
+                <span className="bar">{Math.round(d.confidence * 100)}%</span>
               </div>
             ))}
           </div>
@@ -427,8 +417,8 @@ export default function Page() {
 
       <p className="tip">
         API service: <code>python server/infer_api.py</code> before using the UI.<br />
-        Endpoints — POST <code>/infer</code> (image, conf) · GET <code>/health</code><br />
-        Video mode samples ~9 frames/s while the file plays and draws YOLO/CNN boxes live on the overlay.<br />
+        Endpoints — POST <code>/infer</code> (image &amp; video frames) · POST <code>/infer_batch</code> (several frames) · GET <code>/health</code><br />
+        Video mode samples ~9 frames/s while the file plays and draws detection boxes live on the overlay.<br />
         Small/far signs barely visible at 416 px — raise <em>Sign scale</em> (imgsz) and lower confidence.
       </p>
     </div>
