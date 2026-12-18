@@ -15,7 +15,9 @@ database/
 
 # Training outputs and weights (large — kept on disk, never committed)
 runs/
+runs_v2/
 outputs/
+outputs_v2/
 weights/
 models/
 *.pt

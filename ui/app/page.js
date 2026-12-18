@@ -24,6 +24,7 @@ export default function Page() {
   const [liveDets, setLiveDets] = useState([]);
   const [liveStats, setLiveStats] = useState({ frames: 0, signs: 0, classes: {} });
   const [vstats, setVStats] = useState({ playing: false, w: 0, h: 0, sent: 0, ok: 0, http: null });
+  const [landmark, setLandmark] = useState(null); // best-frame landmark of the last second
 
   const inputRef = useRef(null);
   const videoRef = useRef(null);
@@ -38,15 +39,19 @@ export default function Page() {
   const lastRef = useRef([]);   // hold the last detections to stop box flickering
   const missRef = useRef(0);    // consecutive empty frames
   const zeroRef = useRef(0);    // videoWidth===0 watchdog counter
+  const secBufRef = useRef([]); // frames captured during the current second
+  const flushRef = useRef(null); // 1 Hz timer that sends the second's buffer
 
-  useEffect(() => () => clearInterval(timerRef.current), []);
+  useEffect(() => () => { clearInterval(timerRef.current); clearInterval(flushRef.current); }, []);
 
   function resetLiveStats() {
     setLiveDets([]);
     setLiveStats({ frames: 0, signs: 0, classes: {} });
+    setLandmark(null);
     lastRef.current = [];
     missRef.current = 0;
     zeroRef.current = 0;
+    secBufRef.current = [];
     resetVStats();
   }
 
@@ -126,10 +131,17 @@ export default function Page() {
   }
 
   // — video live loop -------------------------------------------------------
+  // Frames are captured ~9/s into a per-second buffer. Once a second is
+  // complete the whole buffer goes to POST /infer_second, which picks the
+  // BEST-FRAME LANDMARK (sharpest / highest-contrast / newest frame) and
+  // runs detection only on that winner — fewer, better detections.
   function stopLive() {
     clearInterval(timerRef.current);
     timerRef.current = null;
+    clearInterval(flushRef.current);
+    flushRef.current = null;
     busyRef.current = false;
+    secBufRef.current = [];
     setLive(false);
   }
 
@@ -141,12 +153,16 @@ export default function Page() {
     resetVStats();
     if (v.paused || v.ended) v.play().catch(() => {});
     setLive(true);
+    secBufRef.current = [];
     clearInterval(timerRef.current);
-    timerRef.current = setInterval(grabAndSend, 110); // ~9 analysed fps
-    grabAndSend();
+    timerRef.current = setInterval(grabFrame, 110); // ~9 frames buffered per second
+    clearInterval(flushRef.current);
+    flushRef.current = setInterval(flushSecond, 1000); // one landmark request per second
+    grabFrame();
+    setTimeout(flushSecond, 1000);
   }
 
-  function grabAndSend() {
+  function grabFrame() {
     const v = videoRef.current, c = captureRef.current;
     if (!v || !c) return;
     if (v.paused || v.ended) { setVStats((s) => ({ ...s, playing: false })); return; }
@@ -165,39 +181,57 @@ export default function Page() {
     const h = Math.round(v.videoHeight * scale) || v.videoHeight;
     c.width = w; c.height = h;
     c.getContext("2d", { alpha: false }).drawImage(v, 0, 0, w, h);
-    busyRef.current = true;
     c.toBlob((blob) => {
-      if (!blob) { busyRef.current = false; return; }
-      const fd = new FormData();
-      fd.append("image", new File([blob], "frame.jpg", { type: "image/jpeg" }));
-      fetch(`/api/infer?conf=${confRef.current}&imgsz=${imgszRef.current}`, { method: "POST", body: fd })
-        .then(async (r) => {
-          const st = r.status;
-          const data = await r.json().catch(() => ({}));
-          setVStats((s) => ({
-            ...s, playing: !v.paused, w: v.videoWidth, h: v.videoHeight,
-            http: st, sent: s.sent + 1, ok: s.ok + (st === 200 ? 1 : 0),
-          }));
-          if (data.error || data.detail) throw new Error(data.error || data.detail);
-          const dets = data.detections || [];
-          if (dets.length) { lastRef.current = dets; missRef.current = 0; }
-          else { missRef.current += 1; }
-          const shown = dets.length ? dets
-            : (missRef.current < 3 ? lastRef.current : []); // hold boxes briefly on miss
-          setLiveDets(shown);
-          setLiveStats((s) => {
-            const classes = { ...s.classes };
-            dets.forEach((d) => { classes[d.class_name] = (classes[d.class_name] || 0) + 1; });
-            return { frames: s.frames + 1, signs: s.signs + dets.length, classes };
-          });
-          drawOverlay(w, h, shown);
-        })
-        .catch((e) => {
-          setError(e.message + " — make sure the model server is running:  python server/infer_api.py");
-          stopLive();
-        })
-        .finally(() => { busyRef.current = false; });
+      if (!blob) return;
+      secBufRef.current.push({ blob, t: v.currentTime });
+      if (secBufRef.current.length > 12) secBufRef.current.shift(); // safety cap
+      setVStats((s) => ({ ...s, playing: !v.paused, w: v.videoWidth, h: v.videoHeight }));
     }, "image/jpeg", 0.6);
+  }
+
+  function flushSecond() {
+    const buf = secBufRef.current;
+    if (!buf.length || busyRef.current) return;      // never overlap requests
+    const frames = buf.splice(0, buf.length);        // consume the second
+    busyRef.current = true;
+    const fd = new FormData();
+    frames.forEach((f, i) => fd.append("images", new File([f.blob], `f${i}.jpg`, { type: "image/jpeg" })));
+    fetch(`/api/infer_second?conf=${confRef.current}&imgsz=${imgszRef.current}&top=1`, { method: "POST", body: fd })
+      .then(async (r) => {
+        const st = r.status;
+        const data = await r.json().catch(() => ({}));
+        const v = videoRef.current;
+        setVStats((s) => ({
+          ...s, playing: !!(v && !v.paused), w: v?.videoWidth || s.w, h: v?.videoHeight || s.h,
+          http: st, sent: s.sent + 1, ok: s.ok + (st === 200 ? 1 : 0),
+        }));
+        if (data.error || data.detail) throw new Error(data.error || data.detail);
+        const winner = data.results?.[0];
+        if (!winner) return;
+        const dets = winner.detections || [];
+        setLandmark({
+          score: winner.landmark_score ?? null,
+          index: winner.landmark_index ?? 0,
+          of: data.count,
+          selected: data.selected,
+        });
+        if (dets.length) { lastRef.current = dets; missRef.current = 0; }
+        else { missRef.current += 1; }
+        const shown = dets.length ? dets
+          : (missRef.current < 3 ? lastRef.current : []); // hold boxes briefly on miss
+        setLiveDets(shown);
+        setLiveStats((s) => {
+          const classes = { ...s.classes };
+          dets.forEach((d) => { classes[d.class_name] = (classes[d.class_name] || 0) + 1; });
+          return { frames: s.frames + 1, signs: s.signs + dets.length, classes };
+        });
+        drawOverlay(winner.width, winner.height, shown);
+      })
+      .catch((e) => {
+        setError(e.message + " — make sure the model server is running:  python server/infer_api.py");
+        stopLive();
+      })
+      .finally(() => { busyRef.current = false; });
   }
 
   function drawOverlay(w, h, detections) {
@@ -237,8 +271,8 @@ export default function Page() {
       <div className="hero">
         <h1>🚦 Traffic Sign Recognition</h1>
         <p>
-          Unified YOLO + Transformer + LSTM model detects and classifies traffic signs.<br />
-          Upload a photo — or drop dashcam footage and watch live detection.
+          YOLO11s detector + ResNet18 classifier (v4) detect and classify traffic signs.<br />
+          Upload a photo — or drop dashcam footage and watch live best-frame detection.
         </p>
       </div>
 
@@ -359,6 +393,14 @@ export default function Page() {
             {vstats.http != null && <>{" · "}last HTTP <strong style={{ color: "var(--text)" }}>{vstats.http}</strong></>}
             {!live && !vstats.sent && <> — start the video and press ▶ start</>}
           </p>
+          {landmark && (
+            <p style={{ color: "var(--muted)", fontSize: 12.5, margin: "4px 0 0" }}>
+              ⭐ best-frame landmark: frame <strong style={{ color: "var(--text)" }}>{landmark.index + 1}</strong>
+              {" / "}{landmark.of}
+              {landmark.score != null && <> · quality <strong style={{ color: "var(--text)" }}>{Math.round(landmark.score * 100)}%</strong></>}
+              {" · "}1 of {landmark.of} frames analysed per second
+            </p>
+          )}
           {liveStats.signs > 0 && (
             <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 10 }}>
               <span className="chip orange">🎞 frames {liveStats.frames}</span>
@@ -388,7 +430,7 @@ export default function Page() {
       {loading && (
         <div className="card" style={{ marginTop: 20, textAlign: "center" }}>
           <div className="spinner" />
-          Running unified model…
+          Running model…
         </div>
       )}
 
@@ -417,8 +459,8 @@ export default function Page() {
 
       <p className="tip">
         API service: <code>python server/infer_api.py</code> before using the UI.<br />
-        Endpoints — POST <code>/infer</code> (image &amp; video frames) · POST <code>/infer_batch</code> (several frames) · GET <code>/health</code><br />
-        Video mode samples ~9 frames/s while the file plays and draws detection boxes live on the overlay.<br />
+        Endpoints — POST <code>/infer</code> (image) · POST <code>/infer_second</code> (best-frame landmark) · POST <code>/infer_batch</code> (several frames) · GET <code>/health</code><br />
+        Video mode buffers ~9 frames per second, picks the <strong>best-frame landmark</strong> (sharpest + highest contrast + freshest motion) and detects on it once per second.<br />
         Small/far signs barely visible at 416 px — raise <em>Sign scale</em> (imgsz) and lower confidence.
       </p>
     </div>
