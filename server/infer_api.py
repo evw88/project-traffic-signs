@@ -150,12 +150,16 @@ class InferenceEngine:
         return max(votes, key=votes.get)
 
     # ------------------------------------------------------------- detections
-    def _detections(self, img, res, conf_th):
+    def _detections(self, img, res, conf_th, annotate=True):
         H, W = img.shape[:2]
         out = img.copy()
         detections = []
         for b in res.boxes:
             x1, y1, x2, y2 = map(int, b.xyxy[0].tolist())
+            try:
+                tid = int(b.id) if b.id is not None else None   # ByteTrack id
+            except Exception:
+                tid = None
             x1, y1 = max(0, x1), max(0, y1)
             x2, y2 = min(W - 1, x2), min(H - 1, y2)
             cls_id = int(b.cls)
@@ -175,9 +179,12 @@ class InferenceEngine:
                 "detector_class": det_name,
                 "cnn_class": cnn_name,
                 "cnn_conf": round(cnn_conf, 3),
+                "track_id": tid,
                 "box": [x1, y1, x2, y2],
             })
 
+            if not annotate:
+                continue
             cv2.rectangle(out, (x1, y1), (x2, y2), (0, 200, 255), 2)
             cv2.putText(out, f"{final} {det_conf:.2f}", (x1, max(12, y1 - 4)),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 200, 255), 1, cv2.LINE_AA)
@@ -185,6 +192,8 @@ class InferenceEngine:
                 cv2.putText(out, f"{cnn_name} {cnn_conf:.2f}", (x1, min(H - 5, y2 + 14)),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.5, (80, 255, 80), 1, cv2.LINE_AA)
 
+        if not annotate:
+            return {"width": W, "height": H, "detections": detections}
         ok, buf = cv2.imencode(".jpg", out, [cv2.IMWRITE_JPEG_QUALITY, 88])
         if not ok:
             raise RuntimeError("could not encode annotated image")
@@ -204,19 +213,67 @@ class InferenceEngine:
                 for img, res in zip(imgs, results)]
 
     def infer_second(self, imgs, conf_th=DEF_CONF, imgsz=IMG_DET_SIZE, top=1):
-        """Best-frame landmark over one second, then detection on the winners."""
-        marks = best_frame_landmark(imgs, top=top)
-        winners = [imgs[i] for i, _ in marks]
-        results = self.infer_batch(winners, conf_th, imgsz) if winners else []
-        for (idx, score), r in zip(marks, results):
+        """Best-frame landmark over one second, then detection on the winners.
+
+        Landmark selection is done by the PRETRAINED MODEL itself: every frame
+        of the second is run through the YOLO11s detector and scored by its
+        total detection confidence — the frame where the model sees the most
+        confident signs is the landmark. Only if no frame yields any detection
+        (no landmark exists) does it fall back to the classic heuristic
+        (sharpness + contrast + motion).
+        """
+        if not imgs:
+            return {"count": 0, "selected": 0, "source": "none",
+                    "landmarks": [], "results": []}
+
+        # --- pass 1: the detector votes on every frame of the second ---
+        results = self.detector.predict(source=list(imgs), conf=conf_th,
+                                        imgsz=int(imgsz), verbose=False)
+        model_scores = [round(sum(float(b.conf) for b in r.boxes), 4)
+                        for r in results]
+
+        if max(model_scores) > 0:
+            # a landmark exists -> the pretrained model picks it
+            order = sorted(range(len(imgs)), key=lambda i: model_scores[i],
+                           reverse=True)
+            marks = [(i, model_scores[i]) for i in order[:max(1, int(top))]]
+            source = "model"
+        else:
+            # no sign anywhere in the second -> heuristic fallback
+            marks = best_frame_landmark(imgs, top=top)
+            source = "heuristic"
+
+        out = []
+        for idx, score in marks:
+            r = self._detections(imgs[idx], results[idx], conf_th)
             r["landmark_index"] = idx
             r["landmark_score"] = score
+            out.append(r)
         return {
             "count": len(imgs),
             "selected": len(marks),
+            "source": source,
             "landmarks": [{"index": i, "score": s} for i, s in marks],
-            "results": results,
+            "results": out,
         }
+
+    # ------------------------------------------------------- live ByteTrack
+    def track_frame(self, img, conf_th=DEF_CONF, imgsz=IMG_DET_SIZE,
+                    reset=False):
+        """One live frame through YOLO + ByteTrack (Kalman-predicted boxes).
+
+        The tracker persists between calls, so boxes keep stable ids across
+        frames and the Kalman filter predicts position between detections.
+        `reset=True` starts a fresh tracking session (new video).
+        """
+        if reset:
+            pred = getattr(self.detector, "predictor", None)
+            for t in (getattr(pred, "trackers", None) or []):
+                t.reset()
+        res = self.detector.track(source=img, conf=conf_th, imgsz=int(imgsz),
+                                  persist=True, tracker="bytetrack.yaml",
+                                  verbose=False)[0]
+        return self._detections(img, res, conf_th, annotate=False)
 
 
 engine = InferenceEngine()
@@ -231,7 +288,7 @@ def health():
     return {"ready": engine.ready, "device": str(device),
             "detector": str(DET_WEIGHTS.relative_to(ROOT)) if DET_WEIGHTS.exists() else None,
             "classifier": str(CLF_WEIGHTS.relative_to(ROOT)) if CLF_WEIGHTS.exists() else None,
-            "imgsz": IMG_DET_SIZE, "conf": DEF_CONF}
+            "tracker": "bytetrack", "imgsz": IMG_DET_SIZE, "conf": DEF_CONF}
 
 
 async def _decode_all(images: List[UploadFile]):
@@ -259,11 +316,36 @@ async def infer(image: UploadFile = File(...), conf: float = DEF_CONF,
         raise HTTPException(500, f"inference failed: {e}") from e
 
 
+@app.post("/infer_track")
+async def infer_track(image: UploadFile = File(...), conf: float = DEF_CONF,
+                      imgsz: int = IMG_DET_SIZE, reset: int = 0):
+    """One live video frame -> YOLO + ByteTrack (Kalman-predicted boxes).
+
+    Tracker state persists between calls, so track ids stay stable while the
+    video plays. Pass reset=1 on the first frame of a new video.
+    """
+    imgsz = int(min(1600, max(256, imgsz)))
+    data = await image.read()
+    img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+    if img is None:
+        raise HTTPException(400, "could not decode image (jpg/png expected)")
+    try:
+        return engine.track_frame(img, conf_th=conf, imgsz=imgsz,
+                                  reset=bool(reset))
+    except Exception as e:
+        raise HTTPException(500, f"tracking failed: {e}") from e
+
+
 @app.post("/infer_second")
 async def infer_second(images: List[UploadFile] = File(...),
                        conf: float = DEF_CONF, imgsz: int = IMG_DET_SIZE,
                        top: int = 1):
-    """One second of frames -> best-frame landmark -> detections on winner(s)."""
+    """One second of frames -> best-frame landmark -> detections on winner(s).
+
+    The landmark is chosen by the pretrained detector itself (highest total
+    detection confidence); falls back to the sharpness/contrast heuristic
+    only when no frame contains a sign.
+    """
     if not images:
         raise HTTPException(400, "no images provided")
     imgsz = int(min(1600, max(256, imgsz)))

@@ -39,10 +39,17 @@ export default function Page() {
   const lastRef = useRef([]);   // hold the last detections to stop box flickering
   const missRef = useRef(0);    // consecutive empty frames
   const zeroRef = useRef(0);    // videoWidth===0 watchdog counter
-  const secBufRef = useRef([]); // frames captured during the current second
-  const flushRef = useRef(null); // 1 Hz timer that sends the second's buffer
+  const tracksRef = useRef(new Map()); // track_id -> {box, vel, t, label} for smoothing
+  const secRef = useRef({ count: 0, best: -1, score: 0 }); // best-frame landmark of current second
+  const rafRef = useRef(null);  // 60 fps overlay render loop
+  const firstRef = useRef(true);// next frame must reset the server tracker
+  const flushRef = useRef(null); // 1 Hz landmark publisher
 
-  useEffect(() => () => { clearInterval(timerRef.current); clearInterval(flushRef.current); }, []);
+  useEffect(() => () => {
+    clearInterval(timerRef.current);
+    clearInterval(flushRef.current);
+    if (rafRef.current) cancelAnimationFrame(rafRef.current);
+  }, []);
 
   function resetLiveStats() {
     setLiveDets([]);
@@ -51,7 +58,8 @@ export default function Page() {
     lastRef.current = [];
     missRef.current = 0;
     zeroRef.current = 0;
-    secBufRef.current = [];
+    tracksRef.current = new Map();
+    secRef.current = { count: 0, best: -1, score: 0 };
     resetVStats();
   }
 
@@ -131,17 +139,24 @@ export default function Page() {
   }
 
   // — video live loop -------------------------------------------------------
-  // Frames are captured ~9/s into a per-second buffer. Once a second is
-  // complete the whole buffer goes to POST /infer_second, which picks the
-  // BEST-FRAME LANDMARK (sharpest / highest-contrast / newest frame) and
-  // runs detection only on that winner — fewer, better detections.
+  // Every captured frame goes to POST /infer_track (YOLO + ByteTrack): the
+  // server keeps stable track ids and a Kalman filter predicts box motion.
+  // The overlay is redrawn at 60 fps with client-side velocity extrapolation,
+  // so rectangles glide between detections instead of stepping once a second.
+  // Each second the best-frame landmark (chosen by the model's own confidence)
+  // is reported in the badge.
   function stopLive() {
     clearInterval(timerRef.current);
     timerRef.current = null;
     clearInterval(flushRef.current);
     flushRef.current = null;
+    if (rafRef.current) cancelAnimationFrame(rafRef.current);
+    rafRef.current = null;
     busyRef.current = false;
-    secBufRef.current = [];
+    tracksRef.current = new Map();
+    secRef.current = { count: 0, best: -1, score: 0 };
+    const cv = overlayRef.current;
+    if (cv) cv.getContext("2d").clearRect(0, 0, cv.width, cv.height);
     setLive(false);
   }
 
@@ -153,13 +168,24 @@ export default function Page() {
     resetVStats();
     if (v.paused || v.ended) v.play().catch(() => {});
     setLive(true);
-    secBufRef.current = [];
+    tracksRef.current = new Map();
+    secRef.current = { count: 0, best: -1, score: 0 };
+    firstRef.current = true;               // next frame resets the tracker
     clearInterval(timerRef.current);
-    timerRef.current = setInterval(grabFrame, 110); // ~9 frames buffered per second
+    timerRef.current = setInterval(grabFrame, 110); // ~9 tracked fps
     clearInterval(flushRef.current);
-    flushRef.current = setInterval(flushSecond, 1000); // one landmark request per second
+    flushRef.current = setInterval(publishLandmark, 1000); // landmark per second
+    rafRef.current = requestAnimationFrame(renderLoop);
     grabFrame();
-    setTimeout(flushSecond, 1000);
+  }
+
+  // best-frame landmark of the current second — chosen by the pretrained
+  // model: the frame whose detections carry the highest total confidence.
+  function publishLandmark() {
+    const s = secRef.current;
+    setLandmark({ index: Math.max(0, s.best), of: Math.max(1, s.count),
+                  score: Math.min(1, s.score) });
+    secRef.current = { count: 0, best: -1, score: 0 };
   }
 
   function grabFrame() {
@@ -182,82 +208,109 @@ export default function Page() {
     c.width = w; c.height = h;
     c.getContext("2d", { alpha: false }).drawImage(v, 0, 0, w, h);
     c.toBlob((blob) => {
-      if (!blob) return;
-      secBufRef.current.push({ blob, t: v.currentTime });
-      if (secBufRef.current.length > 12) secBufRef.current.shift(); // safety cap
-      setVStats((s) => ({ ...s, playing: !v.paused, w: v.videoWidth, h: v.videoHeight }));
+      if (!blob || busyRef.current) return;   // drop the frame rather than queue
+      busyRef.current = true;
+      const reset = firstRef.current ? 1 : 0;
+      firstRef.current = false;
+      const fd = new FormData();
+      fd.append("image", new File([blob], "frame.jpg", { type: "image/jpeg" }));
+      fetch(`/api/infer_track?conf=${confRef.current}&imgsz=${imgszRef.current}&reset=${reset}`,
+        { method: "POST", body: fd })
+        .then(async (r) => {
+          const st = r.status;
+          const data = await r.json().catch(() => ({}));
+          const vv = videoRef.current;
+          setVStats((s) => ({
+            ...s, playing: !!(vv && !vv.paused), w: vv?.videoWidth || s.w, h: vv?.videoHeight || s.h,
+            http: st, sent: s.sent + 1, ok: s.ok + (st === 200 ? 1 : 0),
+          }));
+          if (data.error || data.detail) throw new Error(data.error || data.detail);
+          const dets = data.detections || [];
+
+          // — merge into the track store with per-corner velocity (EMA) —
+          const now = performance.now();
+          const map = tracksRef.current;
+          const score = dets.reduce((a, d) => a + (d.confidence || 0), 0);
+          const sec = secRef.current;
+          sec.count += 1;
+          if (score > sec.score) { sec.best = sec.count - 1; sec.score = score; }
+          dets.forEach((d, i) => {
+            const id = d.track_id != null ? d.track_id : `u${i}`;
+            const prev = map.get(id);
+            const vel = [0, 0, 0, 0];
+            if (prev) {
+              const dt = Math.max(0.03, (now - prev.t) / 1000);
+              d.box.forEach((b, k) => {
+                vel[k] = 0.5 * prev.vel[k] + 0.5 * (b - prev.box[k]) / dt; // EMA
+              });
+            }
+            map.set(id, {
+              box: d.box, vel, t: now,
+              label: `${d.class_name} ${Math.round(d.confidence * 100)}%`,
+            });
+          });
+
+          // — chips: hold boxes briefly on a miss —
+          if (dets.length) { lastRef.current = dets; missRef.current = 0; }
+          else { missRef.current += 1; }
+          const shown = dets.length ? dets
+            : (missRef.current < 3 ? lastRef.current : []);
+          setLiveDets(shown);
+          setLiveStats((s) => {
+            const classes = { ...s.classes };
+            dets.forEach((d) => { classes[d.class_name] = (classes[d.class_name] || 0) + 1; });
+            return { frames: s.frames + 1, signs: s.signs + dets.length, classes };
+          });
+          const cv = overlayRef.current;
+          if (cv && data.width && cv.width !== data.width) {
+            cv.width = data.width; cv.height = data.height;
+          }
+        })
+        .catch((e) => {
+          setError(e.message + " — make sure the model server is running:  python server/infer_api.py");
+          stopLive();
+        })
+        .finally(() => { busyRef.current = false; });
     }, "image/jpeg", 0.6);
   }
 
-  function flushSecond() {
-    const buf = secBufRef.current;
-    if (!buf.length || busyRef.current) return;      // never overlap requests
-    const frames = buf.splice(0, buf.length);        // consume the second
-    busyRef.current = true;
-    const fd = new FormData();
-    frames.forEach((f, i) => fd.append("images", new File([f.blob], `f${i}.jpg`, { type: "image/jpeg" })));
-    fetch(`/api/infer_second?conf=${confRef.current}&imgsz=${imgszRef.current}&top=1`, { method: "POST", body: fd })
-      .then(async (r) => {
-        const st = r.status;
-        const data = await r.json().catch(() => ({}));
-        const v = videoRef.current;
-        setVStats((s) => ({
-          ...s, playing: !!(v && !v.paused), w: v?.videoWidth || s.w, h: v?.videoHeight || s.h,
-          http: st, sent: s.sent + 1, ok: s.ok + (st === 200 ? 1 : 0),
-        }));
-        if (data.error || data.detail) throw new Error(data.error || data.detail);
-        const winner = data.results?.[0];
-        if (!winner) return;
-        const dets = winner.detections || [];
-        setLandmark({
-          score: winner.landmark_score ?? null,
-          index: winner.landmark_index ?? 0,
-          of: data.count,
-          selected: data.selected,
-        });
-        if (dets.length) { lastRef.current = dets; missRef.current = 0; }
-        else { missRef.current += 1; }
-        const shown = dets.length ? dets
-          : (missRef.current < 3 ? lastRef.current : []); // hold boxes briefly on miss
-        setLiveDets(shown);
-        setLiveStats((s) => {
-          const classes = { ...s.classes };
-          dets.forEach((d) => { classes[d.class_name] = (classes[d.class_name] || 0) + 1; });
-          return { frames: s.frames + 1, signs: s.signs + dets.length, classes };
-        });
-        drawOverlay(winner.width, winner.height, shown);
-      })
-      .catch((e) => {
-        setError(e.message + " — make sure the model server is running:  python server/infer_api.py");
-        stopLive();
-      })
-      .finally(() => { busyRef.current = false; });
-  }
-
-  function drawOverlay(w, h, detections) {
+  // 60 fps overlay: redraws every animation frame, extrapolating each track
+  // with its velocity (Kalman-style prediction) so boxes glide smoothly
+  // between the ~9 Hz tracker updates, then fade out if a track goes stale.
+  function renderLoop() {
     const cv = overlayRef.current;
-    if (!cv) return;
-    cv.width = w; cv.height = h;
-    const ctx = cv.getContext("2d");
-    ctx.clearRect(0, 0, w, h);
-    ctx.lineJoin = "round";
-    ctx.textBaseline = "top";
-    const lw = Math.max(2, Math.round(w / 320));
-    const font = Math.max(12, Math.round(w / 56));
-    const pad = 3, th = font + pad * 2;
-    ctx.font = `${font}px "Segoe UI", sans-serif`;
-    for (const d of detections) {
-      const [x1, y1, x2, y2] = d.box;
-      ctx.lineWidth = lw;
-      ctx.strokeStyle = "#ffc400";
-      ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
-      const l1 = `${d.class_name} ${Math.round(d.confidence * 100)}%`;
-      const ly1 = Math.max(0, y1 - th - 2);
-      ctx.fillStyle = "rgba(30, 20, 0, .78)";
-      ctx.fillRect(x1, ly1, ctx.measureText(l1).width + pad * 2, th);
-      ctx.fillStyle = "#ffd54a";
-      ctx.fillText(l1, x1 + pad, ly1 + pad);
+    if (cv) {
+      const ctx = cv.getContext("2d");
+      const now = performance.now();
+      ctx.clearRect(0, 0, cv.width, cv.height);
+      ctx.lineJoin = "round";
+      ctx.textBaseline = "top";
+      const w = cv.width || 1;
+      const lw = Math.max(2, Math.round(w / 320));
+      const font = Math.max(12, Math.round(w / 56));
+      const pad = 3, th = font + pad * 2;
+      ctx.font = `${font}px "Segoe UI", sans-serif`;
+      const map = tracksRef.current;
+      for (const [id, tr] of map) {
+        const age = (now - tr.t) / 1000;
+        if (age > 1.2) { map.delete(id); continue; }     // stale track -> drop
+        const fade = age > 0.6 ? Math.max(0, 1 - (age - 0.6) / 0.6) : 1;
+        // predict: box + velocity * elapsed, velocity decaying over time
+        const decay = Math.exp(-age * 2);
+        const [x1, y1, x2, y2] = tr.box.map((b, i) => b + tr.vel[i] * age * decay);
+        ctx.globalAlpha = fade;
+        ctx.lineWidth = lw;
+        ctx.strokeStyle = "#ffc400";
+        ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+        const ly1 = Math.max(0, y1 - th - 2);
+        ctx.fillStyle = "rgba(30, 20, 0, .78)";
+        ctx.fillRect(x1, ly1, ctx.measureText(tr.label).width + pad * 2, th);
+        ctx.fillStyle = "#ffd54a";
+        ctx.fillText(tr.label, x1 + pad, ly1 + pad);
+        ctx.globalAlpha = 1;
+      }
     }
+    rafRef.current = requestAnimationFrame(renderLoop);
   }
 
   function onDrop(e) {
@@ -395,10 +448,10 @@ export default function Page() {
           </p>
           {landmark && (
             <p style={{ color: "var(--muted)", fontSize: 12.5, margin: "4px 0 0" }}>
-              ⭐ best-frame landmark: frame <strong style={{ color: "var(--text)" }}>{landmark.index + 1}</strong>
+              ⭐ best-frame landmark (model-picked): frame <strong style={{ color: "var(--text)" }}>{landmark.index + 1}</strong>
               {" / "}{landmark.of}
-              {landmark.score != null && <> · quality <strong style={{ color: "var(--text)" }}>{Math.round(landmark.score * 100)}%</strong></>}
-              {" · "}1 of {landmark.of} frames analysed per second
+              {" · "}quality <strong style={{ color: "var(--text)" }}>{Math.round(landmark.score * 100)}%</strong>
+              {" · "}boxes tracked by ByteTrack + Kalman at 60 fps
             </p>
           )}
           {liveStats.signs > 0 && (
@@ -459,8 +512,8 @@ export default function Page() {
 
       <p className="tip">
         API service: <code>python server/infer_api.py</code> before using the UI.<br />
-        Endpoints — POST <code>/infer</code> (image) · POST <code>/infer_second</code> (best-frame landmark) · POST <code>/infer_batch</code> (several frames) · GET <code>/health</code><br />
-        Video mode buffers ~9 frames per second, picks the <strong>best-frame landmark</strong> (sharpest + highest contrast + freshest motion) and detects on it once per second.<br />
+        Endpoints — POST <code>/infer</code> (image) · POST <code>/infer_track</code> (live ByteTrack) · POST <code>/infer_second</code> (best-frame landmark) · GET <code>/health</code><br />
+        Video mode tracks ~9 frames/s with <strong>ByteTrack + Kalman</strong> (stable ids, predicted motion) and redraws boxes at 60 fps; each second the <strong>best-frame landmark</strong> is picked by the model's own detection confidence.<br />
         Small/far signs barely visible at 416 px — raise <em>Sign scale</em> (imgsz) and lower confidence.
       </p>
     </div>
